@@ -1,6 +1,7 @@
 package trojan
 
 import (
+	"encoding/binary"
 	"io"
 	"net"
 	"sync"
@@ -83,11 +84,17 @@ func newVLESSMultiLengthPacketWriter(writer buf.Writer) *vlessMultiLengthPacketW
 }
 
 func (w *vlessMultiLengthPacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
-	defer buf.ReleaseMulti(mb)
-	framed := make(buf.MultiBuffer, 0, len(mb))
+	framed := mb[:0]
 	for _, packet := range mb {
 		length := packet.Len()
 		if length == 0 || length > 65535 {
+			packet.Release()
+			continue
+		}
+		if header := packet.Prepend(2); header != nil {
+			binary.BigEndian.PutUint16(header, uint16(length))
+			packet.UDP = nil
+			framed = append(framed, packet)
 			continue
 		}
 		var frame *buf.Buffer
@@ -99,8 +106,10 @@ func (w *vlessMultiLengthPacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) erro
 		_ = frame.WriteByte(byte(length >> 8))
 		_ = frame.WriteByte(byte(length))
 		_, _ = frame.Write(packet.Bytes())
+		packet.Release()
 		framed = append(framed, frame)
 	}
+	clear(mb[len(framed):])
 	if framed.IsEmpty() {
 		return nil
 	}

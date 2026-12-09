@@ -82,7 +82,12 @@ func (d *vlessUDPTestDispatcher) DispatchLink(ctx context.Context, destination n
 		return err
 	}
 	d.record(ctx, destination, payload)
-	return link.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(d.response)})
+	response := buf.NewPacket()
+	if _, err := response.Write(d.response); err != nil {
+		response.Release()
+		return err
+	}
+	return link.Writer.WriteMultiBuffer(buf.MultiBuffer{response})
 }
 
 func (d *vlessUDPTestDispatcher) Dispatch(ctx context.Context, destination net.Destination) (*transport.Link, error) {
@@ -413,7 +418,7 @@ func TestVLESSVisionUDP443OverExistingTLS(t *testing.T) {
 	server.policyManager = &testPolicyManager{}
 	dispatcher := &vlessUDPTestDispatcher{
 		received: make(chan vlessUDPDispatch, 1),
-		response: []byte("vision-quic-response"),
+		response: bytes.Repeat([]byte{0x51}, buf.Size),
 	}
 
 	serverRaw, clientRaw := stdnet.Pipe()

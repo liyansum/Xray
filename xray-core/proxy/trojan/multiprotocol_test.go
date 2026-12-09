@@ -320,11 +320,20 @@ func TestVLESSUDPPacketCodecPreservesDatagrams(t *testing.T) {
 	var wire bytes.Buffer
 	writer := newVLESSMultiLengthPacketWriter(buf.NewWriter(&wire))
 	largePacket := bytes.Repeat([]byte{0x5a}, buf.Size+1024)
-	packets := [][]byte{{0xc3, 0, 0, 1, 'q'}, []byte("second-datagram"), largePacket}
-	mb := make(buf.MultiBuffer, 0, len(packets))
-	for _, packet := range packets {
-		mb = append(mb, buf.FromBytes(packet))
+	packets := [][]byte{{0xc3, 0, 0, 1, 'q'}, []byte("second-datagram"), bytes.Repeat([]byte{0x35}, buf.Size), largePacket}
+	mb := buf.MultiBuffer{buf.New()}
+	for i, payload := range packets {
+		if i%2 == 0 {
+			packet := buf.NewPacket()
+			if _, err := packet.Write(payload); err != nil {
+				t.Fatal(err)
+			}
+			mb = append(mb, packet)
+		} else {
+			mb = append(mb, buf.FromBytes(payload))
+		}
 	}
+	mb = append(mb, buf.FromBytes(make([]byte, 65536)))
 	if err := writer.WriteMultiBuffer(mb); err != nil {
 		t.Fatal(err)
 	}
@@ -344,6 +353,9 @@ func TestVLESSUDPPacketCodecPreservesDatagrams(t *testing.T) {
 		if len(packet) != 1 {
 			t.Fatalf("one datagram was split into %d buffers", len(packet))
 		}
+	}
+	if wire.Len() != 0 {
+		t.Fatalf("unexpected bytes after final datagram: %d", wire.Len())
 	}
 }
 

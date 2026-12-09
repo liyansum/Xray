@@ -2,7 +2,6 @@ package mux
 
 import (
 	"context"
-	"io"
 	"sync"
 	"time"
 
@@ -13,7 +12,7 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal/done"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/transport"
 )
 
 type SessionManager struct {
@@ -77,6 +76,9 @@ func (m *SessionManager) Add(s *Session) bool {
 	defer m.Unlock()
 
 	if m.closed {
+		return false
+	}
+	if _, exists := m.sessions[s.ID]; exists {
 		return false
 	}
 
@@ -164,6 +166,10 @@ type Session struct {
 	done         *done.Instance
 	XUDP         *XUDP
 	readerDone   chan struct{}
+	packet       *XUDP
+	packetWriter *Writer
+	packetWorker *ServerWorker
+	packetTarget net.Destination
 }
 
 // Close closes all resources associated with this session.
@@ -180,20 +186,11 @@ func (s *Session) Close(locked bool) error {
 	if s.done != nil {
 		s.done.Close()
 	}
-	if s.XUDP == nil {
+	if s.packet != nil {
+		s.packet.detach(s)
+	} else {
 		common.Interrupt(s.input)
 		common.Close(s.output)
-	} else {
-		// Leave EOF in place until the previous response pump has exited. A
-		// reconnect joins readerDone before Recover and installing a new pump.
-		s.input.(*pipe.Reader).ReturnAnError(io.EOF)
-		XUDPManager.Lock()
-		if s.XUDP.Mux == s && s.XUDP.Status == Active {
-			s.XUDP.Expire = time.Now().Add(time.Minute)
-			s.XUDP.Status = Expiring
-			errors.LogDebug(context.Background(), "XUDP put ", s.XUDP.GlobalID)
-		}
-		XUDPManager.Unlock()
 	}
 	s.parent.Remove(locked, s.ID)
 	return nil
@@ -232,16 +229,46 @@ func xudpKey(ctx context.Context, id [8]byte) XUDPKey {
 }
 
 type XUDP struct {
-	Key      XUDPKey
-	GlobalID [8]byte
-	Status   uint64
-	Expire   time.Time
-	Mux      *Session
+	mu           sync.Mutex
+	Key          XUDPKey
+	GlobalID     [8]byte
+	Status       uint64
+	Expire       time.Time
+	Mux          *Session
+	queue        *buf.PacketQueue
+	link         *transport.Link
+	cancel       context.CancelFunc
+	closed       bool
+	readerDone   chan struct{}
+	cached       bool
+	responses    *buf.PacketQueue
+	ownerChanged chan struct{}
+	finishOnce   sync.Once
+	ctx          context.Context
 }
 
 func (x *XUDP) Interrupt() {
-	common.Interrupt(x.Mux.input)
-	common.Close(x.Mux.output)
+	x.mu.Lock()
+	if x.closed {
+		x.mu.Unlock()
+		return
+	}
+	x.closed = true
+	link := x.link
+	if x.cancel != nil {
+		x.cancel()
+	}
+	if x.queue != nil {
+		x.queue.Interrupt()
+	}
+	if x.responses != nil {
+		x.responses.Interrupt()
+	}
+	x.mu.Unlock()
+	if link != nil {
+		common.Interrupt(link.Reader)
+		common.Interrupt(link.Writer)
+	}
 }
 
 var XUDPManager struct {
@@ -255,15 +282,22 @@ func init() {
 		for {
 			time.Sleep(time.Minute)
 			now := time.Now()
+			var expired []*XUDP
 			XUDPManager.Lock()
 			for id, x := range XUDPManager.Map {
+				x.mu.Lock()
 				if x.Status == Expiring && now.After(x.Expire) {
-					x.Interrupt()
+					x.closed = true
+					expired = append(expired, x)
 					delete(XUDPManager.Map, id)
 					errors.LogDebug(context.Background(), "XUDP del ", id)
 				}
+				x.mu.Unlock()
 			}
 			XUDPManager.Unlock()
+			for _, x := range expired {
+				x.stopExpired()
+			}
 		}
 	}()
 }

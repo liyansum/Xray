@@ -18,6 +18,31 @@ type testCounter struct {
 	value atomic.Int64
 }
 
+func TestPacketReaderHeadroomKeepsFullUDPReceiveSize(t *testing.T) {
+	receiver, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer receiver.Close()
+	sender, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+	payload := bytespkg.Repeat([]byte{0xc3}, buf.Size)
+	if _, err := sender.WriteToUDP(payload, receiver.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatal(err)
+	}
+	_ = receiver.SetReadDeadline(time.Now().Add(time.Second))
+	dest := net.DestinationFromAddr(sender.LocalAddr())
+	reader := NewPacketReader(&internet.PacketConnWrapper{PacketConn: receiver, Dest: sender.LocalAddr()}, net.UDPDestination(nil, 0), dest)
+	mb, err := reader.ReadMultiBuffer()
+	defer buf.ReleaseMulti(mb)
+	if err != nil || len(mb) != 1 || !bytespkg.Equal(mb[0].Bytes(), payload) {
+		t.Fatalf("UDP truncated by framing headroom: bytes=%d err=%v", mb.Len(), err)
+	}
+}
+
 func (c *testCounter) Value() int64      { return c.value.Load() }
 func (c *testCounter) Set(v int64) int64 { return c.value.Swap(v) }
 func (c *testCounter) Add(v int64) int64 { return c.value.Add(v) - v }

@@ -2,6 +2,7 @@ package trojan
 
 import (
 	"io"
+	"net"
 	"sync"
 
 	"github.com/xtls/xray-core/common/buf"
@@ -13,6 +14,23 @@ import (
 type synchronizedVLESSWriter struct {
 	mu     sync.Mutex
 	writer buf.Writer
+	conn   net.Conn
+}
+
+// Interrupt must not acquire mu: the writer holding it can be blocked in TCP.
+func (w *synchronizedVLESSWriter) Interrupt() {
+	if c, ok := w.conn.(interface{ NetConn() net.Conn }); ok {
+		_ = c.NetConn().Close()
+	} else if w.conn != nil {
+		_ = w.conn.Close()
+	}
+}
+
+func (w *synchronizedVLESSWriter) Close() error {
+	if w.conn != nil {
+		return w.conn.Close()
+	}
+	return nil
 }
 
 func (w *synchronizedVLESSWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {

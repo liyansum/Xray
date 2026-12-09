@@ -36,7 +36,9 @@ func SniffBittorrent(b []byte) (*SniffHeader, error) {
 
 func SniffUTP(b []byte) (*SniffHeader, error) {
 	if len(b) < 20 {
-		return nil, common.ErrNoClue
+		// A uTP header must fit in this datagram. Another UDP packet cannot
+		// complete it; asking for more data delays short DNS and other packets.
+		return nil, errNotBittorrent
 	}
 
 	buffer := buf.FromBytes(b)

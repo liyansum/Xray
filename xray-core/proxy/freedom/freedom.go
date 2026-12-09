@@ -317,7 +317,7 @@ type PacketReader struct {
 }
 
 func (r *PacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	b := buf.New()
+	b := buf.NewPacket()
 	readStarted := time.Now()
 	n, d, err := r.PacketConnWrapper.ReadFrom(b.WritableBytes())
 	readImmediately := time.Since(readStarted) <= 100*time.Microsecond
@@ -339,7 +339,7 @@ func (r *PacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		// permanent 16-buffer recvmmsg working set.
 		var messages [7]internetudp.BatchReadMessage
 		for i := range messages {
-			messages[i].Buffer = buf.New()
+			messages[i].Buffer = buf.NewPacket()
 		}
 		batchN, batchErr := r.BatchConn.Read(messages[:], true)
 		for i := 0; i < batchN; i++ {

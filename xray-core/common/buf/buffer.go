@@ -21,6 +21,10 @@ var ErrBufferFull = errors.New("buffer is full")
 // which adds an allocation on the data path.
 var pool = sync.Pool{New: func() any { return new([Size]byte) }}
 
+const PacketHeadroom = 64
+
+var packetPool = sync.Pool{New: func() any { return new([Size + PacketHeadroom]byte) }}
+
 // ownership represents the data owner of the buffer.
 type ownership uint8
 
@@ -28,6 +32,7 @@ const (
 	managed ownership = iota
 	unmanaged
 	bytespools
+	packetManaged
 )
 
 // Buffer is a recyclable allocation of a byte array. Buffer.Release() recycles
@@ -48,6 +53,21 @@ func New() *Buffer {
 	return &Buffer{
 		v: buf[:],
 	}
+}
+
+// NewPacket reserves framing space without reducing the datagram receive size.
+func NewPacket() *Buffer {
+	storage := packetPool.Get().(*[Size + PacketHeadroom]byte)
+	return &Buffer{v: storage[:], start: PacketHeadroom, end: PacketHeadroom, ownership: packetManaged}
+}
+
+// Prepend reserves an existing prefix; nil means this buffer has no headroom.
+func (b *Buffer) Prepend(n int32) []byte {
+	if n < 0 || n > b.start {
+		return nil
+	}
+	b.start -= n
+	return b.v[b.start : b.start+n]
 }
 
 // NewExisted creates a standard size Buffer with an existed bytearray, managed.
@@ -111,6 +131,8 @@ func (b *Buffer) Release() {
 		}
 	case bytespools:
 		bytespool.Free(p)
+	case packetManaged:
+		packetPool.Put((*[Size + PacketHeadroom]byte)(p))
 	}
 	b.UDP = nil
 }
@@ -120,6 +142,10 @@ func (b *Buffer) Release() {
 func (b *Buffer) Clear() {
 	b.start = 0
 	b.end = 0
+	if b.ownership == packetManaged && b.v != nil {
+		b.start = PacketHeadroom
+		b.end = PacketHeadroom
+	}
 }
 
 // Byte returns the bytes at index.
@@ -252,6 +278,9 @@ func (b *Buffer) Len() int32 {
 func (b *Buffer) Cap() int32 {
 	if b == nil {
 		return 0
+	}
+	if b.ownership == packetManaged && b.v != nil {
+		return int32(len(b.v)) - PacketHeadroom
 	}
 	return int32(len(b.v))
 }

@@ -350,7 +350,7 @@ func (s *Server) processVLESS(ctx context.Context, conn stat.Connection, iConn s
 		clientReader = proxy.NewVisionReader(clientReader, trafficState, true, ctx, conn, input, rawInput, nil)
 		visionWriter := proxy.NewVisionWriter(bufferedWriter, trafficState, false, ctx, conn, nil, nil)
 		if command == protocol.RequestCommandMux {
-			clientWriter = &synchronizedVLESSWriter{writer: visionWriter}
+			clientWriter = visionWriter
 		} else {
 			clientWriter = visionWriter
 		}
@@ -364,6 +364,9 @@ func (s *Server) processVLESS(ctx context.Context, conn stat.Connection, iConn s
 			clientReader = newVLESSLengthPacketReader(reader)
 		}
 		clientWriter = newVLESSMultiLengthPacketWriter(clientWriter)
+	}
+	if command == protocol.RequestCommandMux {
+		clientWriter = &synchronizedVLESSWriter{writer: clientWriter, conn: iConn}
 	}
 	bufferedWriter.SetFlushNext()
 

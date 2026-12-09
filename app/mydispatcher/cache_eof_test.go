@@ -1,6 +1,7 @@
 package mydispatcher
 
 import (
+	"bytes"
 	"context"
 	stderrors "errors"
 	"io"
@@ -14,6 +15,44 @@ import (
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/stats"
 )
+
+type cacheTimeoutRecoveryReader struct{ step int }
+
+func (r *cacheTimeoutRecoveryReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	return r.ReadMultiBufferTimeout(0)
+}
+
+func (r *cacheTimeoutRecoveryReader) ReadMultiBufferTimeout(time.Duration) (buf.MultiBuffer, error) {
+	r.step++
+	switch r.step {
+	case 1:
+		return buf.MultiBuffer{buf.FromBytes([]byte("GET /"))}, nil
+	case 2:
+		return nil, buf.ErrReadTimeout
+	default:
+		return buf.MultiBuffer{buf.FromBytes([]byte(" HTTP/1.1\r\nHost: example.com\r\n\r\n"))}, io.EOF
+	}
+}
+
+func TestSniffTimeoutDoesNotTerminateForwarding(t *testing.T) {
+	reader := &cachedReader{reader: new(cacheTimeoutRecoveryReader)}
+	defer reader.Interrupt()
+	preview := buf.New()
+	defer preview.Release()
+	if err := reader.Cache(preview, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.Cache(preview, time.Second); !stderrors.Is(err, buf.ErrReadTimeout) {
+		t.Fatalf("expected sniffing timeout: %v", err)
+	}
+	var output bytes.Buffer
+	if err := buf.Copy(reader, buf.NewWriter(&output)); err != nil {
+		t.Fatalf("local sniff timeout escaped into forwarding: %v", err)
+	}
+	if output.String() != "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n" {
+		t.Fatalf("incomplete forwarded request: %q", output.String())
+	}
+}
 
 type cacheEOFReader struct {
 	mb    buf.MultiBuffer

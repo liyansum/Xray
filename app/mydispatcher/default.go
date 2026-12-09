@@ -64,7 +64,11 @@ func (r *cachedReader) Cache(b *buf.Buffer, deadline time.Duration) error {
 	} else {
 		buf.ReleaseMulti(mb)
 	}
-	r.err = err
+	// A sniffing deadline does not terminate the underlying stream. Retain EOF
+	// and real read failures, but let forwarding resume after this local timeout.
+	if errors.Cause(err) != buf.ErrReadTimeout {
+		r.err = err
+	}
 	b.Clear()
 	rawBytes := b.Extend(min(r.cache.Len(), b.Cap()))
 	n := r.cache.Copy(rawBytes)
@@ -335,6 +339,9 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 		ctx = session.ContextWithContent(ctx, content)
 	}
 
+	if destination.Network == net.Network_UDP {
+		return d.dispatchPacketLink(ctx, destination)
+	}
 	sniffingRequest := content.SniffingRequest
 	inbound, outbound, err := d.getLink(ctx)
 	if err != nil {
@@ -469,6 +476,9 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, netw
 					case common.ErrNoClue:
 						totalAttempt++
 					case protocol.ErrProtoNeedMoreData:
+						if payload.Len() == payload.Cap() {
+							return nil, errSniffingTimeout
+						}
 						// Keep reading until the shared sniffing deadline.
 					default:
 						return result, err
@@ -491,7 +501,7 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, netw
 	return contentResult, contentErr
 }
 
-func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination) {
+func (d *DefaultDispatcher) resolveOutbound(ctx context.Context, destination net.Destination) (context.Context, outbound.Handler, error) {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	var handler outbound.Handler
@@ -499,13 +509,10 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 	// Check if domain and protocol hit the rule
 	sessionInbound := session.InboundFromContext(ctx)
 	// Whether the inbound connection contains a user
-	if sessionInbound.User != nil {
+	if sessionInbound != nil && sessionInbound.User != nil && d.RuleManager != nil {
 		if d.RuleManager.Detect(sessionInbound.Tag, destination.String(), sessionInbound.User.Email) {
 			errors.LogError(ctx, fmt.Sprintf("User %s access %s reject by rule", sessionInbound.User.Email, destination.String()))
-			newError("destination is reject by rule")
-			common.Close(link.Writer)
-			common.Interrupt(link.Reader)
-			return
+			return ctx, nil, newError("UDP/TCP destination rejected by rule")
 		}
 	}
 
@@ -520,9 +527,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 			handler = h
 		} else {
 			errors.LogError(ctx, "non existing tag for platform initialized detour: ", forcedOutboundTag)
-			common.Close(link.Writer)
-			common.Interrupt(link.Reader)
-			return
+			return ctx, nil, newError("forced outbound handler does not exist")
 		}
 	} else if d.router != nil {
 		if route, err := d.router.PickRoute(routingLink); err == nil {
@@ -537,9 +542,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 				handler = h
 			} else {
 				errors.LogWarning(ctx, "non existing outTag: ", outTag)
-				common.Close(link.Writer)
-				common.Interrupt(link.Reader)
-				return
+				return ctx, nil, newError("routed outbound handler does not exist")
 			}
 		} else {
 			errors.LogInfo(ctx, "default route for ", destination)
@@ -557,9 +560,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 
 	if handler == nil {
 		errors.LogInfo(ctx, "default outbound handler not exist")
-		common.Close(link.Writer)
-		common.Interrupt(link.Reader)
-		return
+		return ctx, nil, newError("default outbound handler does not exist")
 	}
 
 	ob.Tag = handler.Tag()
@@ -578,5 +579,15 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 		log.Record(accessMessage)
 	}
 
+	return ctx, handler, nil
+}
+
+func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination) {
+	ctx, handler, err := d.resolveOutbound(ctx, destination)
+	if err != nil {
+		common.Close(link.Writer)
+		common.Interrupt(link.Reader)
+		return
+	}
 	handler.Dispatch(ctx, link)
 }

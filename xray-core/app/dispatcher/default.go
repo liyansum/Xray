@@ -57,7 +57,9 @@ func (r *cachedReader) Cache(b *buf.Buffer, deadline time.Duration) error {
 	} else {
 		buf.ReleaseMulti(mb)
 	}
-	r.err = err
+	if errors.Cause(err) != buf.ErrReadTimeout {
+		r.err = err
+	}
 	b.Clear()
 	rawBytes := b.Extend(min(r.cache.Len(), b.Cap()))
 	n := r.cache.Copy(rawBytes)

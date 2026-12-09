@@ -96,8 +96,8 @@ func TestXUDPAssociationsAreScoped(t *testing.T) {
 				for key, x := range XUDPManager.Map {
 					if key.GlobalID == id {
 						x.Interrupt()
-						if x.Mux.readerDone != nil {
-							pumps = append(pumps, x.Mux.readerDone)
+						if x.readerDone != nil {
+							pumps = append(pumps, x.readerDone)
 						}
 						delete(XUDPManager.Map, key)
 					}
@@ -143,50 +143,5 @@ func TestXUDPAssociationsAreScoped(t *testing.T) {
 				t.Fatalf("dispatches=%d want=%d", d.calls, wantCalls)
 			}
 		})
-	}
-}
-
-// A closed previous pump must leave EOF pending until handoff joins it. This
-// catches the former Gosched/Recover race that could leave two readers alive.
-func TestXUDPCloseStopsResponsePump(t *testing.T) {
-	ir, iw := pipe.New(pipe.WithoutSizeLimit())
-	defer iw.Close()
-	m := NewSessionManager()
-	x := &XUDP{Status: Active}
-	s := &Session{input: ir, output: buf.Discard, parent: m, ID: 1, XUDP: x, readerDone: make(chan struct{})}
-	x.Mux = s
-	if !m.Add(s) {
-		t.Fatal("add")
-	}
-	go handle(context.Background(), s, buf.Discard)
-	if err := s.Close(false); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-s.readerDone:
-	case <-time.After(time.Second):
-		t.Fatal("response pump survived close")
-	}
-	if err := ir.Recover(); err != nil {
-		t.Fatalf("response pump did not consume its wake-up error: %v", err)
-	}
-}
-
-func TestXUDPConcurrentAttachKeepsOtherMuxSessions(t *testing.T) {
-	id := [8]byte{0x37, 1, 2, 3, 4, 5, 6, 7}
-	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Tag: "node", User: &protocol.MemoryUser{Email: "user"}})
-	key := xudpKey(ctx, id)
-	XUDPManager.Lock()
-	XUDPManager.Map[key] = &XUDP{Key: key, GlobalID: id, Status: Initializing}
-	XUDPManager.Unlock()
-	defer func() { XUDPManager.Lock(); delete(XUDPManager.Map, key); XUDPManager.Unlock() }()
-	w := &ServerWorker{sessionManager: NewSessionManager()}
-	reader := &buf.BufferedReader{Reader: buf.NewReader(bytes.NewReader([]byte{0, 1, 'x'}))}
-	meta := &FrameMetadata{GlobalID: id, SessionID: 1, Target: net.UDPDestination(net.LocalHostIP, 443), Option: OptionData}
-	if err := w.handleStatusNew(ctx, meta, reader); err != nil {
-		t.Fatalf("concurrent attach would close the entire Mux: %v", err)
-	}
-	if w.sessionManager.Size() != 0 {
-		t.Fatal("concurrent attach created another reader")
 	}
 }

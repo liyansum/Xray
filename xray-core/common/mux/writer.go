@@ -1,6 +1,8 @@
 package mux
 
 import (
+	"encoding/binary"
+
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
@@ -131,6 +133,7 @@ const packetBatchFrames = 32
 func (w *Writer) writePackets(mb buf.MultiBuffer) error {
 	batch := make(buf.MultiBuffer, 0, min(len(mb), packetBatchFrames)*2)
 	var size int32
+	frames := 0
 	defer func() {
 		buf.ReleaseMulti(batch)
 		buf.ReleaseMulti(mb)
@@ -139,6 +142,7 @@ func (w *Writer) writePackets(mb buf.MultiBuffer) error {
 		pending := batch
 		batch = nil // the underlying writer owns every submitted buffer
 		size = 0
+		frames = 0
 		return w.writer.WriteMultiBuffer(pending)
 	}
 	for !mb.IsEmpty() {
@@ -146,23 +150,65 @@ func (w *Writer) writePackets(mb buf.MultiBuffer) error {
 		mb, packet = buf.SplitFirst(mb)
 		meta := w.getNextFrameMeta()
 		meta.Option.Set(OptionData)
-		frame, err := frameHeader(meta, buf.MultiBuffer{packet})
+		frame, frameSize, err := packetFrame(meta, packet)
 		if err != nil {
 			packet.Release()
 			return err
 		}
-		frameSize := frame.Len() + packet.Len()
-		if len(batch) > 0 && (size+frameSize > packetBatchBytes || len(batch)/2 >= packetBatchFrames) {
+		if len(batch) > 0 && (size+frameSize > packetBatchBytes || frames >= packetBatchFrames) {
 			if err := flush(); err != nil {
 				frame.Release()
 				packet.Release()
 				return err
 			}
 		}
-		batch = append(batch, frame, packet)
+		if frame != nil {
+			batch = append(batch, frame)
+		}
+		batch = append(batch, packet)
+		frames++
 		size += frameSize
 	}
 	return flush()
+}
+
+// UDP receive buffers reserve a small prefix. Normal response headers fit there,
+// including IPv6, so neither an 8KB header buffer nor a payload copy is needed.
+func packetFrame(meta FrameMetadata, packet *buf.Buffer) (*buf.Buffer, int32, error) {
+	length := packet.Len()
+	if meta.SessionStatus == SessionStatusKeep && (packet.UDP == nil || packet.UDP.Address.Family().IsIP()) {
+		// Encode this fixed-size Keep header directly in the prefix. Routing it
+		// through io.Writer/addressParser would allocate a temporary Buffer and
+		// several tiny slices for every datagram, negating the pool savings.
+		headerSize := 8
+		if packet.UDP != nil {
+			headerSize += 20
+			if packet.UDP.Address.Family().IsIPv4() {
+				headerSize -= 12
+			}
+		}
+		if header := packet.Prepend(int32(headerSize)); header != nil {
+			binary.BigEndian.PutUint16(header[:2], uint16(headerSize-4))
+			binary.BigEndian.PutUint16(header[2:4], meta.SessionID)
+			header[4], header[5] = byte(meta.SessionStatus), byte(meta.Option)
+			if packet.UDP != nil {
+				header[6] = byte(TargetNetworkUDP)
+				binary.BigEndian.PutUint16(header[7:9], uint16(packet.UDP.Port))
+				header[9] = byte(protocol.AddressTypeIPv6)
+				if packet.UDP.Address.Family().IsIPv4() {
+					header[9] = byte(protocol.AddressTypeIPv4)
+				}
+				copy(header[10:], packet.UDP.Address.IP())
+			}
+			binary.BigEndian.PutUint16(header[headerSize-2:], uint16(length))
+			return nil, packet.Len(), nil
+		}
+	}
+	frame, err := frameHeader(meta, buf.MultiBuffer{packet})
+	if err != nil {
+		return nil, 0, err
+	}
+	return frame, frame.Len() + length, nil
 }
 
 // Close implements common.Closable.

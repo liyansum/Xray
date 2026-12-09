@@ -90,6 +90,8 @@ type ServerWorker struct {
 	sessionManager *SessionManager
 	done           *done.Instance
 	timer          *time.Ticker
+	output         *queuedOutput
+	stopped        *done.Instance
 }
 
 func NewServerWorker(ctx context.Context, d routing.Dispatcher, link *transport.Link) (*ServerWorker, error) {
@@ -99,7 +101,9 @@ func NewServerWorker(ctx context.Context, d routing.Dispatcher, link *transport.
 		sessionManager: NewSessionManager(),
 		done:           done.New(),
 		timer:          time.NewTicker(60 * time.Second),
+		stopped:        done.New(),
 	}
+	worker.output = newQueuedOutput(link.Writer, func() { _ = worker.done.Close() })
 	if inbound := session.InboundFromContext(ctx); inbound != nil {
 		inbound.CanSpliceCopy = 3
 	}
@@ -131,8 +135,15 @@ func (w *ServerWorker) monitor() {
 		select {
 		case <-w.done.Wait():
 			w.sessionManager.Close()
-			common.Interrupt(w.link.Writer)
+			if w.output != nil {
+				_ = w.output.Close()
+				<-w.output.done
+			}
+			_ = common.Close(w.link.Writer)
 			common.Interrupt(w.link.Reader)
+			if w.stopped != nil {
+				_ = w.stopped.Close()
+			}
 			return
 		case <-w.timer.C:
 			if w.sessionManager.CloseIfNoSessionAndIdle(checkSize, checkCount) {
@@ -151,6 +162,9 @@ func (w *ServerWorker) Closed() bool {
 }
 
 func (w *ServerWorker) WaitClosed() <-chan struct{} {
+	if w.stopped != nil {
+		return w.stopped.Wait()
+	}
 	return w.done.Wait()
 }
 
@@ -198,6 +212,9 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 	if inbound := session.InboundFromContext(ctx); meta.GlobalID != [8]byte{} && inbound != nil && inbound.User != nil {
 		return w.handleXUDP(ctx, meta, reader)
 	}
+	if meta.Target.Network == net.Network_UDP {
+		return w.handlePacketSession(ctx, meta, reader, false)
+	}
 
 	link, err := w.dispatcher.Dispatch(ctx, meta.Target)
 	if err != nil {
@@ -220,7 +237,7 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 		s.Close(false)
 		return errors.New("failed to add new session")
 	}
-	go handle(ctx, s, w.link.Writer)
+	go handle(ctx, s, w.responseOutput())
 	if !meta.Option.Has(OptionData) {
 		return nil
 	}
@@ -243,10 +260,44 @@ func (w *ServerWorker) handleStatusKeep(meta *FrameMetadata, reader *buf.Buffere
 	s, found := w.sessionManager.Get(meta.SessionID)
 	if !found {
 		// Notify remote peer to close this session.
-		closingWriter := NewResponseWriter(meta.SessionID, w.link.Writer, protocol.TransferTypeStream)
+		closingWriter := NewResponseWriter(meta.SessionID, w.responseOutput(), protocol.TransferTypeStream)
 		closingWriter.Close()
 
 		return buf.Copy(NewStreamReader(reader), buf.Discard)
+	}
+
+	if s.packet != nil {
+		mb, err := NewPacketReader(reader, &meta.Target).ReadMultiBuffer()
+		if err != nil {
+			return err
+		}
+		if mb[0].UDP == nil {
+			mb[0].UDP = &s.packetTarget
+		}
+		for len(mb) < 8 {
+			size, ready := bufferedKeepPacket(reader, s.ID)
+			if !ready || mb.Len()+int32(size) > 32*1024 {
+				break
+			}
+			var next FrameMetadata
+			if err := next.Unmarshal(reader, false); err != nil {
+				buf.ReleaseMulti(mb)
+				return err
+			}
+			packet, err := NewPacketReader(reader, &next.Target).ReadMultiBuffer()
+			if err != nil {
+				buf.ReleaseMulti(mb)
+				return err
+			}
+			if packet[0].UDP == nil {
+				packet[0].UDP = &s.packetTarget
+			}
+			mb, _ = buf.MergeMulti(mb, packet)
+		}
+		if err := s.output.WriteMultiBuffer(mb); err != nil {
+			_ = s.Close(false)
+		}
+		return nil
 	}
 
 	rr := s.NewReader(reader, &meta.Target)

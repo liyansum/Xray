@@ -3,11 +3,11 @@ package buf
 import (
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// ErrPacketQueueFull signals an explicit overload, rather than silently losing
-// datagrams or blocking an unrelated multiplexed session.
+// ErrPacketQueueFull signals overload on a queue that requires complete writes.
 var ErrPacketQueueFull = io.ErrShortBuffer
 
 // PacketQueue transfers ownership of complete datagrams without blocking its
@@ -21,6 +21,8 @@ type PacketQueue struct {
 	err            error
 	notify         chan struct{}
 	budget         *PacketQueueBudget
+	dropOverflow   bool
+	dropped        uint64
 }
 
 // PacketQueueBudget bounds all target queues in one UDP association together.
@@ -28,11 +30,15 @@ type PacketQueueBudget struct {
 	mu                  sync.Mutex
 	bytes, maxBytes     int32
 	packets, maxPackets int
+	dropped             atomic.Uint64
 }
 
 func NewPacketQueueBudget(bytes int32, packets int) *PacketQueueBudget {
 	return &PacketQueueBudget{maxBytes: bytes, maxPackets: packets}
 }
+
+// DroppedDatagrams counts datagrams dropped across the queues using this budget.
+func (b *PacketQueueBudget) DroppedDatagrams() uint64 { return b.dropped.Load() }
 func (b *PacketQueueBudget) reserve(bytes int32, packets int) bool {
 	if b == nil {
 		return true
@@ -66,6 +72,14 @@ func NewPacketQueueWithBudget(maxBytes int32, maxPackets int, budget *PacketQueu
 	return q
 }
 
+// NewDatagramQueue keeps the prefix that fits and drops excess datagrams. Each
+// buffer must hold one complete datagram. The optional budget can be shared.
+func NewDatagramQueue(maxBytes int32, maxPackets int, budget *PacketQueueBudget) *PacketQueue {
+	q := NewPacketQueueWithBudget(maxBytes, maxPackets, budget)
+	q.dropOverflow = true
+	return q
+}
+
 func (q *PacketQueue) signal() {
 	select {
 	case q.notify <- struct{}{}:
@@ -90,26 +104,55 @@ func (q *PacketQueue) TryWriteMultiBuffer(mb MultiBuffer) error {
 	}
 	size := mb.Len()
 	q.mu.Lock()
-	err := q.err
-	if err == nil && (q.size+size > q.maxBytes || q.count+len(mb) > q.maxPackets) {
-		err = ErrPacketQueueFull
+	if q.err != nil {
+		err := q.err
+		q.mu.Unlock()
+		return err
 	}
-	if err == nil {
-		if !q.budget.reserve(size, len(mb)) {
-			err = ErrPacketQueueFull
+	var dropped MultiBuffer
+	if !q.reserve(size, len(mb)) {
+		if !q.dropOverflow {
+			q.mu.Unlock()
+			return ErrPacketQueueFull
+		}
+		count := 0
+		size = 0
+		for _, packet := range mb {
+			length := packet.Len()
+			if q.size+size+length > q.maxBytes || q.count+count+1 > q.maxPackets || !q.budget.reserve(length, 1) {
+				break
+			}
+			size += length
+			count++
+		}
+		dropped = mb[count:]
+		mb = mb[:count:count]
+		q.dropped += uint64(len(dropped))
+		if q.budget != nil {
+			q.budget.dropped.Add(uint64(len(dropped)))
 		}
 	}
-	if err == nil {
+	if len(mb) > 0 {
 		q.items = append(q.items, mb)
 		q.size += size
 		q.count += len(mb)
 	}
 	q.mu.Unlock()
-	if err != nil {
-		return err
+	ReleaseMulti(dropped)
+	if len(mb) > 0 {
+		q.signal()
 	}
-	q.signal()
 	return nil
+}
+
+func (q *PacketQueue) reserve(bytes int32, packets int) bool {
+	return q.size+bytes <= q.maxBytes && q.count+packets <= q.maxPackets && q.budget.reserve(bytes, packets)
+}
+
+func (q *PacketQueue) DroppedDatagrams() uint64 {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.dropped
 }
 
 func (q *PacketQueue) take(all bool) (MultiBuffer, error) {

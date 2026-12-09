@@ -360,4 +360,97 @@ func TestUDPTargetRoutingPreservesConeAndChecksRules(t *testing.T) {
 	if e := receive(); e.payload != "still-alive" {
 		t.Fatal(fmt.Sprint(e))
 	}
+	// Cached blocks still report violations in the next panel reporting window.
+	_, _ = d.RuleManager.GetDetectResult("node")
+	send(other, "still-blocked")
+	send(initial, "after-block")
+	if e := receive(); e.payload != "after-block" {
+		t.Fatalf("cached rejection changed: %+v", e)
+	}
+	results, err := d.RuleManager.GetDetectResult("node")
+	if err != nil || len(*results) != 1 || (*results)[0] != (api.DetectResult{UID: 1, RuleID: 10}) {
+		t.Fatalf("cached rejection did not reach the next report: %v %v", results, err)
+	}
+	d.RuleManager.RemoveRule("node")
+	send(other, "unblocked")
+	if e := receive(); e.payload != "unblocked" || e.socket != b.socket {
+		t.Fatalf("rule removal failed to unblock existing socket: %+v", e)
+	}
+}
+
+type pausedUDPRouteHandler struct {
+	*udpRouteTestHandler
+	entered chan struct{}
+	resume  chan struct{}
+}
+
+func (h *pausedUDPRouteHandler) Dispatch(ctx context.Context, link *transport.Link) {
+	close(h.entered)
+	select {
+	case <-h.resume:
+		h.udpRouteTestHandler.Dispatch(ctx, link)
+	case <-ctx.Done():
+		_ = common.Close(link.Writer)
+	}
+}
+
+func TestUDPRouteOverflowLeavesAssociationAndOtherTargetAlive(t *testing.T) {
+	const email = "node|user|1"
+	d := newDispatchLinkTestDispatcher(t, []api.UserInfo{{UID: 1, Email: "user"}})
+	d.router = udpPortRouter{}
+	direct := &pausedUDPRouteHandler{
+		udpRouteTestHandler: &udpRouteTestHandler{tag: "direct", events: make(chan udpRouteEvent, udpRouteQueuePackets+1)},
+		entered:             make(chan struct{}), resume: make(chan struct{}),
+	}
+	dns := &udpRouteTestHandler{tag: "dns", events: make(chan udpRouteEvent, 1)}
+	d.ohm = &udpRouteTestManager{handlers: map[string]outbound.Handler{"direct": direct, "dns": dns}}
+	ctx, cancel := context.WithCancel(dispatchLinkTestContext("vless", email, "192.0.2.1"))
+	defer cancel()
+	slow := net.UDPDestination(net.LocalHostIP, 443)
+	fast := net.UDPDestination(net.LocalHostIP, 53)
+	link, err := d.Dispatch(ctx, slow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer common.Interrupt(link.Reader)
+	defer common.Interrupt(link.Writer)
+	write := func(dest net.Destination, data string, count int) {
+		t.Helper()
+		mb := make(buf.MultiBuffer, count)
+		for i := range mb {
+			mb[i] = buf.New()
+			_, _ = mb[i].WriteString(data)
+			mb[i].UDP = &dest
+		}
+		if err := link.Writer.WriteMultiBuffer(mb); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(h *udpRouteTestHandler, want string) {
+		t.Helper()
+		select {
+		case event := <-h.events:
+			if event.payload != want || event.socket != 1 {
+				t.Fatalf("unexpected delivery: %+v, want %q on original socket", event, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("%s target stopped forwarding", h.tag)
+		}
+	}
+	write(slow, "kept", 1)
+	select {
+	case <-direct.entered:
+	case <-time.After(time.Second):
+		t.Fatal("outbound was not dispatched")
+	}
+	write(slow, "kept", udpRouteQueuePackets-1)
+	write(slow, "overflow", 3)
+	write(fast, "unrelated", 1)
+	read(dns, "unrelated")
+	close(direct.resume)
+	for range udpRouteQueuePackets {
+		read(direct.udpRouteTestHandler, "kept")
+	}
+	write(slow, "resumed", 1)
+	read(direct.udpRouteTestHandler, "resumed")
 }

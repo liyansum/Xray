@@ -501,7 +501,7 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, netw
 	return contentResult, contentErr
 }
 
-func (d *DefaultDispatcher) resolveOutbound(ctx context.Context, destination net.Destination) (context.Context, outbound.Handler, error) {
+func (d *DefaultDispatcher) resolveOutbound(ctx context.Context, destination net.Destination, audit *rule.DecisionCache) (context.Context, outbound.Handler, error) {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	var handler outbound.Handler
@@ -510,7 +510,7 @@ func (d *DefaultDispatcher) resolveOutbound(ctx context.Context, destination net
 	sessionInbound := session.InboundFromContext(ctx)
 	// Whether the inbound connection contains a user
 	if sessionInbound != nil && sessionInbound.User != nil && d.RuleManager != nil {
-		if d.RuleManager.Detect(sessionInbound.Tag, destination.String(), sessionInbound.User.Email) {
+		if d.RuleManager.DetectCached(sessionInbound.Tag, destination.String(), sessionInbound.User.Email, audit) {
 			errors.LogError(ctx, fmt.Sprintf("User %s access %s reject by rule", sessionInbound.User.Email, destination.String()))
 			return ctx, nil, newError("UDP/TCP destination rejected by rule")
 		}
@@ -583,7 +583,7 @@ func (d *DefaultDispatcher) resolveOutbound(ctx context.Context, destination net
 }
 
 func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination) {
-	ctx, handler, err := d.resolveOutbound(ctx, destination)
+	ctx, handler, err := d.resolveOutbound(ctx, destination, nil)
 	if err != nil {
 		common.Close(link.Writer)
 		common.Interrupt(link.Reader)

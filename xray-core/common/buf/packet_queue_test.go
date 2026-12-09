@@ -48,6 +48,44 @@ func TestPacketQueueOrderTerminalAndBudget(t *testing.T) {
 	}
 }
 
+func TestDatagramQueueKeepsPrefixThatFitsSharedBudget(t *testing.T) {
+	budget := NewPacketQueueBudget(6, 4)
+	a := NewDatagramQueue(6, 4, budget)
+	b := NewDatagramQueue(6, 4, budget)
+	defer a.Interrupt()
+	defer b.Interrupt()
+	if err := a.WriteMultiBuffer(queueTestPacket("ab")); err != nil {
+		t.Fatal(err)
+	}
+	batch := append(queueTestPacket("c"), queueTestPacket("def")...)
+	batch = append(batch, queueTestPacket("g")...)
+	if err := b.WriteMultiBuffer(batch); err != nil {
+		t.Fatal(err)
+	}
+	if b.DroppedDatagrams() != 1 || budget.DroppedDatagrams() != 1 || batch[2] != nil {
+		t.Fatal("overflow did not count and release the final datagram")
+	}
+	mb, err := b.ReadMultiBuffer()
+	if err != nil || len(mb) != 2 || string(mb[0].Bytes()) != "c" || string(mb[1].Bytes()) != "def" {
+		bufText := mb.String()
+		ReleaseMulti(mb)
+		t.Fatalf("accepted datagrams changed: %q, %v", bufText, err)
+	}
+	ReleaseMulti(mb)
+	if err := b.WriteMultiBuffer(queueTestPacket("next")); err != nil {
+		t.Fatal(err)
+	}
+	_ = b.Close()
+	mb, err = b.ReadMultiBuffer()
+	if err != nil || mb.String() != "next" {
+		t.Fatalf("capacity was not returned after reading: %q %v", mb.String(), err)
+	}
+	ReleaseMulti(mb)
+	if err := b.WriteMultiBuffer(queueTestPacket("late")); err != io.EOF {
+		t.Fatalf("closed writer returned %v", err)
+	}
+}
+
 func TestPacketBufferFullCapacityAndRelease(t *testing.T) {
 	b := NewPacket()
 	if b.Cap() != Size || b.Available() != Size {

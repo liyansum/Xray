@@ -20,7 +20,7 @@ import (
 func newXUDP(ctx context.Context, key XUDPKey, cached bool) *XUDP {
 	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	x := &XUDP{Key: key, GlobalID: key.GlobalID, cached: cached, cancel: cancel,
-		queue: buf.NewPacketQueue(256*1024, 256), responses: buf.NewPacketQueue(256*1024, 256),
+		queue: buf.NewDatagramQueue(256*1024, 256, nil), responses: buf.NewDatagramQueue(256*1024, 256, nil),
 		readerDone: make(chan struct{}), ownerChanged: make(chan struct{}, 1)}
 	if in := session.InboundFromContext(ctx); in != nil {
 		copy := *in
@@ -165,6 +165,12 @@ func (x *XUDP) deliver() {
 
 func (x *XUDP) run(dispatcher routing.Dispatcher, target net.Destination) {
 	defer close(x.readerDone)
+	defer func() {
+		up, down := x.queue.DroppedDatagrams(), x.responses.DroppedDatagrams()
+		if up+down != 0 {
+			errors.LogInfo(x.ctx, "UDP association overflow dropped ", up, " uplink and ", down, " downlink datagrams")
+		}
+	}()
 	first, err := x.queue.ReadMultiBuffer()
 	if err != nil {
 		return

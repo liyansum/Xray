@@ -2,7 +2,6 @@
 package rule
 
 import (
-	"fmt"
 	"reflect"
 	"slices"
 	"strconv"
@@ -14,8 +13,22 @@ import (
 )
 
 type Manager struct {
-	InboundRule         *sync.Map // Key: Tag, Value: []api.DetectRule
+	inboundRules        sync.Map  // Key: tag, value: *ruleSet
 	InboundDetectResult *sync.Map // key: Tag, value: *detectResultState
+}
+
+type ruleSet struct{ rules []api.DetectRule }
+
+type decision struct {
+	rejected bool
+	ruleID   int
+}
+
+// DecisionCache belongs to one inbound tag and destination. The caller
+// serializes access. A different immutable rule set invalidates the decision.
+type DecisionCache struct {
+	rules *ruleSet
+	match decision
 }
 
 type detectResultState struct {
@@ -25,24 +38,19 @@ type detectResultState struct {
 
 func New() *Manager {
 	return &Manager{
-		InboundRule:         new(sync.Map),
 		InboundDetectResult: new(sync.Map),
 	}
 }
 
 func (r *Manager) UpdateRule(tag string, newRuleList []api.DetectRule) error {
-	newRuleList = slices.Clone(newRuleList)
-	if value, ok := r.InboundRule.LoadOrStore(tag, newRuleList); ok {
-		oldRuleList := value.([]api.DetectRule)
-		if !reflect.DeepEqual(oldRuleList, newRuleList) {
-			r.InboundRule.Store(tag, newRuleList)
-		}
+	if old, ok := r.inboundRules.Load(tag); !ok || !reflect.DeepEqual(old.(*ruleSet).rules, newRuleList) {
+		r.inboundRules.Store(tag, &ruleSet{rules: slices.Clone(newRuleList)})
 	}
 	return nil
 }
 
 func (r *Manager) RemoveRule(tag string) {
-	r.InboundRule.Delete(tag)
+	r.inboundRules.Delete(tag)
 	r.InboundDetectResult.Delete(tag)
 }
 
@@ -61,34 +69,48 @@ func (r *Manager) GetDetectResult(tag string) (*[]api.DetectResult, error) {
 	return &detectResult, nil
 }
 
-func (r *Manager) Detect(tag string, destination string, email string) (reject bool) {
-	reject = false
-	var hitRuleID = -1
-	// If we have some rule for this inbound
-	if value, ok := r.InboundRule.Load(tag); ok {
-		ruleList := value.([]api.DetectRule)
-		for _, r := range ruleList {
-			if r.Pattern.Match([]byte(destination)) {
-				hitRuleID = r.ID
-				reject = true
-				break
+func (r *Manager) Detect(tag, destination, email string) bool {
+	return r.DetectCached(tag, destination, email, nil)
+}
+
+func (r *Manager) DetectCached(tag, destination, email string, cache *DecisionCache) bool {
+	value, _ := r.inboundRules.Load(tag)
+	rules, _ := value.(*ruleSet)
+	var match decision
+	if cache != nil && cache.rules == rules {
+		match = cache.match
+	} else {
+		if rules != nil {
+			for _, rule := range rules.rules {
+				if rule.Pattern.MatchString(destination) {
+					match = decision{rejected: true, ruleID: rule.ID}
+					break
+				}
 			}
 		}
-		// If we hit some rule
-		if reject && hitRuleID != -1 {
-			l := strings.Split(email, "|")
-			uid, err := strconv.Atoi(l[len(l)-1])
-			if err != nil {
-				log.Debug(fmt.Sprintf("Record illegal behavior failed! Cannot find user's uid: %s", email))
-				return reject
-			}
-			newState := &detectResultState{results: make(map[api.DetectResult]struct{})}
-			value, _ := r.InboundDetectResult.LoadOrStore(tag, newState)
-			state := value.(*detectResultState)
-			state.mu.Lock()
-			state.results[api.DetectResult{UID: uid, RuleID: hitRuleID}] = struct{}{}
-			state.mu.Unlock()
+		if cache != nil {
+			cache.rules, cache.match = rules, match
 		}
 	}
-	return reject
+	// Cached rejections still count toward the current panel reporting interval.
+	if match.rejected && match.ruleID != -1 {
+		r.record(tag, email, match.ruleID)
+	}
+	return match.rejected
+}
+
+func (r *Manager) record(tag, email string, ruleID int) {
+	uid, err := strconv.Atoi(email[strings.LastIndexByte(email, '|')+1:])
+	if err != nil {
+		log.Debugf("Record illegal behavior failed! Cannot find user's uid: %s", email)
+		return
+	}
+	value, ok := r.InboundDetectResult.Load(tag)
+	if !ok {
+		value, _ = r.InboundDetectResult.LoadOrStore(tag, &detectResultState{results: make(map[api.DetectResult]struct{})})
+	}
+	state := value.(*detectResultState)
+	state.mu.Lock()
+	state.results[api.DetectResult{UID: uid, RuleID: ruleID}] = struct{}{}
+	state.mu.Unlock()
 }

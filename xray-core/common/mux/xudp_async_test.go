@@ -276,3 +276,82 @@ func TestUnknownSessionEndDoesNotBlockOtherRequests(t *testing.T) {
 		t.Fatal("End response blocked the frame loop")
 	}
 }
+
+func TestXUDPQueueOverflowKeepsAssociation(t *testing.T) {
+	ctx := packetTestContext()
+	dest := net.UDPDestination(net.LocalHostIP, 443)
+	d := &scopeDispatcher{packets: make(chan scopePacket, 8)}
+	x := newXUDP(ctx, XUDPKey{}, true)
+	t.Cleanup(func() {
+		x.Interrupt()
+		select {
+		case <-x.readerDone:
+		case <-time.After(time.Second):
+			t.Error("association did not stop")
+		}
+		cleanupPacketAssociations(t, ctx, d)
+	})
+	go x.run(d, dest)
+	packets := func(payload byte, count int) buf.MultiBuffer {
+		mb := make(buf.MultiBuffer, count)
+		for i := range mb {
+			mb[i] = buf.New()
+			_ = mb[i].WriteByte(payload)
+		}
+		return mb
+	}
+	if err := x.WriteMultiBuffer(packets('u', 257)); err != nil || x.queue.DroppedDatagrams() != 1 {
+		t.Fatalf("uplink full queue returned %v and dropped %d datagrams", err, x.queue.DroppedDatagrams())
+	}
+	select {
+	case <-d.packets:
+	case <-time.After(time.Second):
+		t.Fatal("uplink closed on overflow")
+	}
+
+	// With no Mux owner, the downlink queue must shed the burst and still be
+	// usable after the owner attaches. The outbound reader uses buf.Copy.
+	d.mu.Lock()
+	responses := d.resources[3].(*pipe.Writer)
+	d.mu.Unlock()
+	if err := responses.WriteMultiBuffer(packets('d', 257)); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(time.Second)
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for x.responses.DroppedDatagrams() == 0 {
+		select {
+		case <-ticker.C:
+		case <-deadline:
+			t.Fatal("downlink burst did not record overflow")
+		}
+	}
+	capture := packetResponseCapture{data: make(chan []byte, 64)}
+	w := &ServerWorker{sessionManager: NewSessionManager(), link: &transport.Link{Writer: capture}}
+	s := &Session{parent: w.sessionManager, ID: 1, packet: x, packetWorker: w,
+		packetWriter: NewResponseWriter(1, capture, protocol.TransferTypePacket)}
+	if !w.sessionManager.Add(s) || !x.attach(s) {
+		t.Fatal("queue overflow made the association unattachable")
+	}
+	received := 0
+	for received < 256 {
+		select {
+		case b := <-capture.data:
+			received += bytes.Count(b, []byte{'d'})
+		case <-deadline:
+			t.Fatal("accepted downlink datagrams were discarded")
+		}
+	}
+	if err := responses.WriteMultiBuffer(packets('z', 1)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case b := <-capture.data:
+		if !bytes.Contains(b, []byte{'z'}) {
+			t.Fatalf("downlink did not resume: %x", b)
+		}
+	case <-deadline:
+		t.Fatal("downlink did not resume after overflow")
+	}
+}

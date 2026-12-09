@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"sync"
 
+	"github.com/liyansum/Xray/common/rule"
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
@@ -24,10 +25,11 @@ const udpRouteQueuePackets = 256
 const udpMaxTargets = 256
 
 type udpTarget struct {
-	queue     *buf.PacketQueue
-	writer    *buf.PacketQueue
-	effective net.Destination
-	ready     bool
+	queue        *buf.PacketQueue
+	writer       *buf.PacketQueue
+	auditAddress string
+	audit        rule.DecisionCache
+	ready        bool
 }
 
 type udpBinding struct {
@@ -43,11 +45,12 @@ type udpRoutes struct {
 	cancel        context.CancelFunc
 	link          *transport.Link
 	defaultTarget net.Destination
-	targets       map[string]*udpTarget
+	targets       map[net.Destination]*udpTarget
 	bindings      map[string]*udpBinding
 	closed        bool
 	wg            sync.WaitGroup
 	budget        *buf.PacketQueueBudget
+	limited       uint64
 }
 
 // Account/admit once at the association boundary. Internal route probes use
@@ -59,7 +62,7 @@ func (d *DefaultDispatcher) dispatchPacketLink(ctx context.Context, dest net.Des
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	g := &udpRoutes{dispatcher: d, ctx: ctx, cancel: cancel, link: out, defaultTarget: dest,
-		targets: make(map[string]*udpTarget), bindings: make(map[string]*udpBinding), budget: buf.NewPacketQueueBudget(1024*1024, 1024)}
+		targets: make(map[net.Destination]*udpTarget), bindings: make(map[string]*udpBinding), budget: buf.NewPacketQueueBudget(1024*1024, 1024)}
 	go g.run()
 	go func() { <-ctx.Done(); common.Interrupt(out.Reader) }()
 	return in, nil
@@ -100,7 +103,13 @@ func (g *udpRoutes) stop() {
 }
 
 func (g *udpRoutes) run() {
-	defer func() { g.stop(); g.wg.Wait() }()
+	defer func() {
+		g.stop()
+		g.wg.Wait()
+		if dropped := g.budget.DroppedDatagrams(); dropped+g.limited != 0 {
+			errors.LogInfo(g.ctx, "UDP routing dropped ", dropped, " datagrams on queue overflow and rejected ", g.limited, " writes at target/route limits")
+		}
+	}()
 	for {
 		mb, err := g.link.Reader.ReadMultiBuffer()
 		for !mb.IsEmpty() {
@@ -118,9 +127,9 @@ func (g *udpRoutes) run() {
 	}
 }
 
-func (g *udpRoutes) allowed(dest net.Destination) bool {
+func (g *udpRoutes) allowed(t *udpTarget) bool {
 	in := session.InboundFromContext(g.ctx)
-	return in == nil || in.User == nil || g.dispatcher.RuleManager == nil || !g.dispatcher.RuleManager.Detect(in.Tag, dest.String(), in.User.Email)
+	return in == nil || in.User == nil || g.dispatcher.RuleManager == nil || !g.dispatcher.RuleManager.DetectCached(in.Tag, t.auditAddress, in.User.Email, &t.audit)
 }
 
 func isQUICInitial(packet *buf.Buffer) bool {
@@ -136,7 +145,6 @@ func (g *udpRoutes) enqueue(packet *buf.Buffer) error {
 		copy := dest
 		packet.UDP = &copy
 	}
-	key := dest.String()
 	g.mu.Lock()
 	if g.closed {
 		g.mu.Unlock()
@@ -144,32 +152,30 @@ func (g *udpRoutes) enqueue(packet *buf.Buffer) error {
 		return io.ErrClosedPipe
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		t := g.targets[key]
+		t := g.targets[dest]
 		// A fresh QUIC handshake can carry a different SNI even at the same IP.
 		// Ordinary established packets reuse the prior decision/socket.
 		if t == nil || (t.ready && isQUICInitial(packet)) {
 			if t == nil && len(g.targets) >= udpMaxTargets {
+				g.limited++
 				g.mu.Unlock()
 				packet.Release()
-				return buf.ErrPacketQueueFull
+				return nil
 			}
-			t = &udpTarget{queue: buf.NewPacketQueueWithBudget(udpRouteQueueBytes, udpRouteQueuePackets, g.budget)}
+			t = &udpTarget{queue: buf.NewDatagramQueue(udpRouteQueueBytes, udpRouteQueuePackets, g.budget)}
 			t.writer = t.queue
-			g.targets[key] = t
+			g.targets[dest] = t
 			g.wg.Add(1)
-			go func() { defer g.wg.Done(); g.route(key, t, dest) }()
+			go func() { defer g.wg.Done(); g.route(dest, t) }()
 		}
-		if t.ready && !g.allowed(t.effective) {
+		if t.ready && !g.allowed(t) {
 			g.mu.Unlock()
 			packet.Release()
-			errors.LogWarning(g.ctx, "UDP target rejected by updated audit rule: ", t.effective)
 			return nil
 		}
 		err := t.writer.TryWriteMultiBuffer(buf.MultiBuffer{packet})
 		if err == io.ErrClosedPipe || err == io.EOF {
-			if g.targets[key] == t {
-				delete(g.targets, key)
-			}
+			delete(g.targets, dest)
 			continue
 		}
 		g.mu.Unlock()
@@ -183,7 +189,8 @@ func (g *udpRoutes) enqueue(packet *buf.Buffer) error {
 	return io.ErrClosedPipe
 }
 
-func (g *udpRoutes) route(key string, t *udpTarget, destination net.Destination) {
+func (g *udpRoutes) route(key net.Destination, t *udpTarget) {
+	destination := key
 	ctx := session.ContextWithOutbounds(g.ctx, []*session.Outbound{{}})
 	contentCopy := new(session.Content)
 	if old := session.ContentFromContext(g.ctx); old != nil {
@@ -237,8 +244,11 @@ func (g *udpRoutes) route(key string, t *udpTarget, destination net.Destination)
 			}
 		}
 	}
-	ctx, handler, err := g.dispatcher.resolveOutbound(ctx, destination)
+	ctx, handler, err := g.dispatcher.resolveOutbound(ctx, destination, &t.audit)
 	if err != nil {
+		if cache != nil {
+			cache.Interrupt()
+		}
 		t.queue.Interrupt()
 		g.mu.Lock()
 		if g.targets[key] == t {
@@ -257,10 +267,13 @@ func (g *udpRoutes) route(key string, t *udpTarget, destination net.Destination)
 	g.mu.Lock()
 	if g.closed {
 		g.mu.Unlock()
+		if cache != nil {
+			cache.Interrupt()
+		}
 		t.queue.Interrupt()
 		return
 	}
-	t.effective = destination
+	t.auditAddress = destination.String()
 	t.ready = true
 	if existing := g.bindings[class]; existing != nil {
 		// Lock out producers while draining the sniffed prefix and changing the
@@ -290,16 +303,22 @@ func (g *udpRoutes) route(key string, t *udpTarget, destination net.Destination)
 			_ = t.queue.Close()
 			if err != nil {
 				buf.ReleaseMulti(pending)
-				errors.LogWarningInner(ctx, err, "UDP route queue overflow")
+				errors.LogWarningInner(ctx, err, "UDP route queue failed")
 				g.stop()
 			}
 			return
 		}
 	}
 	if len(g.bindings) >= udpMaxTargets {
+		g.limited++
+		if g.targets[key] == t {
+			delete(g.targets, key)
+		}
 		g.mu.Unlock()
-		errors.LogWarning(ctx, "UDP association route limit exceeded")
-		g.stop()
+		if cache != nil {
+			cache.Interrupt()
+		}
+		t.queue.Interrupt()
 		return
 	}
 	binding := &udpBinding{queue: t.queue, done: make(chan struct{})}
